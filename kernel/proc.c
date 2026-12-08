@@ -124,6 +124,8 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->tickets = 10;
+  p->ticks = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -168,6 +170,8 @@ freeproc(struct proc *p)
   p->killed = 0;
   p->xstate = 0;
   p->state = UNUSED;
+  p->tickets = 0;
+  p->ticks = 0;
 }
 
 // Create a user page table for a given process, with no user memory,
@@ -298,6 +302,8 @@ kfork(void)
   release(&wait_lock);
 
   acquire(&np->lock);
+  np->tickets = p->tickets;
+  np->ticks = 0;
   np->state = RUNNABLE;
   release(&np->lock);
 
@@ -418,6 +424,19 @@ kwait(uint64 addr)
   }
 }
 
+static uint32 rand_seed = 1;
+
+uint32
+k_rand(void)
+{
+  uint32 x = rand_seed;
+  x ^= x << 13;
+  x ^= x >> 17;
+  x ^= x << 5;
+  rand_seed = x;
+  return x;
+}
+
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
@@ -432,42 +451,54 @@ scheduler(void)
   struct cpu *c = mycpu();
 
   c->proc = 0;
-  for (;;) {
+  for(;;){
     // The most recent process to run may have had interrupts
     // turned off; enable them to avoid a deadlock if all
-    // processes are waiting. Then turn them back off
-    // to avoid a possible race between an interrupt
-    // and wfi.
+    // processes are waiting.
     intr_on();
-    intr_off();
 
-    int found = 0;
-    for (p = proc; p < &proc[NPROC]; p++) {
+    // Pass 1: Sum tickets of all RUNNABLE processes
+    int total_tickets = 0;
+    for(p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
-      if (p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
-
-        // Don't re-enable interrupts on release.
-        mycpu()->intena = 0;
-
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
-        c->proc = 0;
-        found = 1;
+      if(p->state == RUNNABLE) {
+        total_tickets += p->tickets;
       }
       release(&p->lock);
     }
-    if (found == 0) {
-      // nothing to run; stop running on this core until an interrupt.
+
+    if(total_tickets == 0) {
+      // Nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
+      continue;
+    }
+
+    // Draw a winning ticket in [1, total_tickets]
+    int winner = (k_rand() % total_tickets) + 1;
+    int counter = 0;
+
+    // Pass 2: Pick the process holding the winning ticket
+    for(p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if(p->state == RUNNABLE) {
+        counter += p->tickets;
+        if(counter >= winner) {
+          p->state = RUNNING;
+          p->ticks++;
+          c->proc = p;
+          swtch(&c->context, &p->context);
+
+          // Process is done running for now.
+          // It should have changed its p->state before coming back.
+          c->proc = 0;
+          release(&p->lock);
+          break;
+        }
+      }
+      release(&p->lock);
     }
   }
-}
+}   
 
 // Switch to scheduler.  Must hold only p->lock
 // and have changed proc->state. Saves and restores
